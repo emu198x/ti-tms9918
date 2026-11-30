@@ -1664,9 +1664,7 @@ mod tests {
         vdp.regs[6] = 0x00; // sprite pattern generator base = 0x0000
 
         // Solid 8x8 pattern at sprite pattern index 0.
-        for row in 0..8 {
-            vdp.vram[row] = 0xFF;
-        }
+        vdp.vram[..8].fill(0xFF);
 
         // Two transparent (colour 0) sprites overlapping horizontally on the
         // same lines. Bytes per sprite: Y, X, pattern, attr (colour in low nibble).
