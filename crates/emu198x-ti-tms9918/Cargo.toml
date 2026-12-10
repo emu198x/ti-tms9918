@@ -9,7 +9,8 @@ version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-readme = "README.md"
+# The repository README, so crates.io shows the same page as GitHub.
+readme = "../../README.md"
 keywords = ["tms9918", "vdp", "video", "msx", "emulator"]
 categories = ["emulators"]
 
