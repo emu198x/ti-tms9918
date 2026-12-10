@@ -115,7 +115,7 @@ impl VdpRegion {
     ///
     /// The manual does not table the 313-line 9929A frame — §3.6.2 gives the
     /// 262-line case only, and
-    /// `reference/by-topic/vdp-tms9918/tms9918a-reference.md` records the gap.
+    /// the project's reference notes (unpublished) record the gap.
     /// MAME's `315_5124.h`, a descendant with the same line budget and the
     /// same 27 and 24 on NTSC, gives 54 and 48 for PAL. Those restore the same
     /// 19 blanked lines and split the extra 51 in the same 27:24 ratio, which
