@@ -2,8 +2,7 @@
 //!
 //! `PALETTE` shipped as fifteen hex constants with no citation. This derives
 //! them instead, from Table 2-3 of the TMS9918A/9928A/9929A data manual
-//! (November 1982), held at
-//! `reference/by-topic/vdp-tms9918/tms9918a-9928a-9929a-vdp-data-manual-nov82.txt`.
+//! (Texas Instruments, November 1982).
 //!
 //! That matters more here than in most crates. Eight machines share this chip
 //! — the ColecoVision, MSX, SG-1000, Sord M5, SVI-328, Memotech MTX, Tatung

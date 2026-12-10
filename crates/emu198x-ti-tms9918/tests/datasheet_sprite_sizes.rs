@@ -1,6 +1,5 @@
 //! Sprite sizes, magnification, and the quadrant layout — from Table 2-5 and
-//! Figure 2-21 of the TMS9918A/9928A/9929A data manual (November 1982), held at
-//! `reference/by-topic/vdp-tms9918/`.
+//! Figure 2-21 of the TMS9918A/9928A/9929A data manual (Texas Instruments, November 1982).
 //!
 //! | SIZE (R1 b1) | MAG (R1 b0) | On-screen | Bit→pixel | Bytes/pattern |
 //! |---|---|---|---|---|

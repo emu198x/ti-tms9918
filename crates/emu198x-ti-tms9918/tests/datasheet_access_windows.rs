@@ -1,7 +1,7 @@
 //! CPU-to-VRAM access windows, checked against the chip's own data manual.
 //!
-//! TMS9918A/9928A/9929A data manual (November 1982), §2.1.5 and Table 2-2,
-//! held at `reference/by-topic/vdp-tms9918/`:
+//! TMS9918A/TMS9928A/TMS9929A Video Display Processors Data Manual (Texas
+//! Instruments, November 1982), §2.1.5 and Table 2-2:
 //!
 //! > The worst case time between windows occurs during the Graphics I or
 //! > Graphics II mode when sprites are being used. During the active display,

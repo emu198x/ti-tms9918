@@ -1,5 +1,5 @@
 //! The sprite coincidence flag, from §2.3.2 and §2.4.5 of the data manual
-//! (November 1982), held at `reference/by-topic/vdp-tms9918/`.
+//! (Texas Instruments, November 1982).
 //!
 //! §2.3.2, with the OCR's `(el` for `(C)` and `0016` for the `$D0` terminator:
 //!

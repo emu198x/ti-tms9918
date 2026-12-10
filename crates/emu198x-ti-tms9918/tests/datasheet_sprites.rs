@@ -1,7 +1,7 @@
 //! The four-sprites-per-line rule, checked against the chip's own data manual.
 //!
-//! TMS9918A/9928A/9929A data manual (November 1982), §2.3.3 and §2.4.5, held at
-//! `reference/by-topic/vdp-tms9918/`. Eight machines share this chip, so a
+//! TMS9918A/9928A/9929A data manual (Texas Instruments, November 1982), §2.3.3
+//! and §2.4.5. Eight machines share this chip, so a
 //! sprite rule that is wrong here is wrong on all of them.
 //!
 //! §2.4.5:
@@ -15,8 +15,8 @@
 //!
 //! # On the status register's bit positions
 //!
-//! `reference/by-topic/vdp-tms9918/tms9918a-reference.md` records that the OCR
-//! of Figure 2-3 is garbled, and that F / 5S / C at bits 7 / 6 / 5 with the
+//! The project's reference notes (unpublished) record that the OCR of Figure
+//! 2-3 is garbled, and that F / 5S / C at bits 7 / 6 / 5 with the
 //! fifth-sprite number in bits 4-0 is the standard layout, consistent with the
 //! §2.3 prose but not legible in the figure itself. These tests inherit that
 //! caveat: the *positions* are convention, the *rules* below are the manual's
