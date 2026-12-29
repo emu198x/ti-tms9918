@@ -8,7 +8,7 @@
 //! moment it is scanned out, so a mid-line register write affects only the
 //! background pixels drawn after it (beam-follows-the-registers). For a static
 //! frame the output is byte-identical to the old batch model — every pixel
-//! routes through the same `bg_pixel`/sprite logic.
+//! routes through the same cell/sprite logic.
 //!
 //! **Sprite fidelity boundary:** sprites are evaluated once per line (at dot 0,
 //! in [`prepare_line_sprites`](Tms9918::prepare_line_sprites)), not per dot.
@@ -321,6 +321,28 @@ struct PendingAccess {
     dots_left: u16,
 }
 
+/// A run of pixels sharing one pattern byte and two colours.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cell {
+    /// Active columns covered, `start..end`. Empty until worked out.
+    start: usize,
+    end: usize,
+    /// Bit 7 is the pixel at `start`.
+    pattern: u8,
+    set: u32,
+    clear: u32,
+}
+
+impl Cell {
+    fn pixel(&self, x: usize) -> u32 {
+        if self.pattern & (0x80 >> (x - self.start)) != 0 {
+            self.set
+        } else {
+            self.clear
+        }
+    }
+}
+
 /// TMS9918 Video Display Processor.
 #[derive(Serialize, Deserialize)]
 pub struct Tms9918 {
@@ -371,6 +393,11 @@ pub struct Tms9918 {
     #[serde(with = "BigArray")]
     sprite_buf: [u8; 256],
 
+    /// The character cell being drawn. Worked out again whenever VRAM or a
+    /// register changes, so it is not part of the machine's state.
+    #[serde(skip)]
+    cell: Cell,
+
     /// Whether an interrupt is being asserted (active-low INT pin).
     pub interrupt: bool,
 
@@ -400,6 +427,7 @@ impl Tms9918 {
                 (region.framebuffer_width() * region.framebuffer_height()) as usize
             ],
             sprite_buf: [0; 256],
+            cell: Cell::default(),
             interrupt: false,
             frame_count: 0,
         }
@@ -531,7 +559,10 @@ impl Tms9918 {
         let addr = self.address as usize & 0x3FFF;
         match kind {
             CpuAccessKind::Read => self.read_buffer = self.vram[addr],
-            CpuAccessKind::Write => self.vram[addr] = self.read_buffer,
+            CpuAccessKind::Write => {
+                self.vram[addr] = self.read_buffer;
+                self.cell = Cell::default();
+            }
         }
         self.address = (self.address + 1) & 0x3FFF;
     }
@@ -562,6 +593,7 @@ impl Tms9918 {
             // Register write: bits 2-0 = register number
             let reg = (value & 0x07) as usize;
             self.regs[reg] = self.latch_value;
+            self.cell = Cell::default();
             // Update interrupt state if IE changed
             if reg == 1 {
                 self.update_interrupt();
@@ -622,6 +654,7 @@ impl Tms9918 {
     /// Direct VRAM write for testing.
     pub fn write_vram(&mut self, addr: u16, value: u8) {
         self.vram[addr as usize & 0x3FFF] = value;
+        self.cell = Cell::default();
     }
 
     // -----------------------------------------------------------------------
@@ -637,7 +670,7 @@ impl Tms9918 {
     /// pixels drawn after it — the same beam-follows-the-registers behaviour
     /// as the real chip. For a static frame (no writes during active display)
     /// this is byte-identical to the previous scanline-batched model, because
-    /// every pixel shares the same `bg_pixel`/sprite logic.
+    /// every pixel shares the same cell/sprite logic.
     pub fn tick(&mut self) -> bool {
         // A CPU access whose window has come round is performed before this
         // dot's pixel is fetched.
@@ -680,6 +713,57 @@ impl Tms9918 {
             }
         }
         false
+    }
+
+    /// Run `dots` dots, exactly as that many calls to [`tick`](Self::tick)
+    /// would. Returns true if a frame was completed.
+    pub fn run(&mut self, mut dots: u32) -> bool {
+        let mut frame_complete = false;
+        while dots != 0 {
+            let span = self.plain_dots().min(dots);
+            if span == 0 {
+                frame_complete |= self.tick();
+                dots -= 1;
+                continue;
+            }
+            if self.scanline < 192 && self.dot < ACTIVE_WIDTH as u16 {
+                let start = usize::from(self.dot);
+                let end = (start + span as usize).min(ACTIVE_WIDTH as usize);
+                self.render_span(self.scanline as usize, start, end);
+            }
+            if let Some(pending) = &mut self.pending_access {
+                pending.dots_left -= span as u16;
+            }
+            self.dot += span as u16;
+            dots -= span;
+        }
+        frame_complete
+    }
+
+    /// Dots from here that only draw pixels: none at the start of a line, in
+    /// its last dot, or where a CPU access is performed.
+    fn plain_dots(&self) -> u32 {
+        if self.dot == 0 {
+            return 0;
+        }
+        let line = u32::from(DOTS_PER_LINE - 1 - self.dot);
+        match &self.pending_access {
+            Some(pending) => line.min(u32::from(pending.dots_left)),
+            None => line,
+        }
+    }
+
+    /// How many dots are sure to pass before the one that can raise the
+    /// interrupt or complete the frame.
+    #[must_use]
+    pub fn quiet_dots(&self) -> u32 {
+        let last = if self.scanline <= 192 {
+            192
+        } else {
+            self.region.lines_per_frame() - 1
+        };
+        u32::from(last - self.scanline) * u32::from(DOTS_PER_LINE)
+            + u32::from(DOTS_PER_LINE - 1 - self.dot)
     }
 
     /// Run for one complete scanline (342 dots). Returns true at frame end.
@@ -825,7 +909,7 @@ impl Tms9918 {
     /// Render one full active scanline by drawing every pixel through the same
     /// per-dot path used by [`tick`](Self::tick). Kept for direct/batched use
     /// (tests, `tick_scanline`); produces identical output to the per-dot loop
-    /// because both share `bg_pixel` and the sprite buffer.
+    /// because both share `cell_at` and the sprite buffer.
     fn render_scanline(&mut self, line: u16) {
         let line = line as usize;
         self.prepare_line_sprites(line);
@@ -841,7 +925,11 @@ impl Tms9918 {
     /// Draw the active pixel at column `x` of `line`: the background pixel for
     /// the current mode, overlaid by this line's sprite pixel if present.
     fn render_pixel(&mut self, line: usize, x: usize) {
-        let bg = self.bg_pixel(line, x);
+        // A new line starts at column 0.
+        if x == 0 || !(self.cell.start..self.cell.end).contains(&x) {
+            self.cell = self.cell_at(line, x);
+        }
+        let bg = self.cell.pixel(x);
         let sprite = self.sprite_buf[x];
         let pixel = if sprite != 0 {
             PALETTE[sprite as usize]
@@ -855,158 +943,115 @@ impl Tms9918 {
         self.framebuffer[idx] = pixel;
     }
 
-    /// The background colour at column `x` of `line`, before sprites. Returns
-    /// the backdrop when the display is blanked.
-    fn bg_pixel(&self, line: usize, x: usize) -> u32 {
+    /// Draw the active pixels `start..end` of `line`, as
+    /// [`render_pixel`](Self::render_pixel) would one by one.
+    fn render_span(&mut self, line: usize, start: usize, end: usize) {
+        let row = (self.region.border_top() as usize + line)
+            * self.region.framebuffer_width() as usize
+            + self.region.border_left() as usize;
+        let mut x = start;
+        while x < end {
+            if x == 0 || !(self.cell.start..self.cell.end).contains(&x) {
+                self.cell = self.cell_at(line, x);
+            }
+            let cell = self.cell;
+            let stop = cell.end.min(end);
+            let pixels = &mut self.framebuffer[row + x..row + stop];
+            for ((at, pixel), &sprite) in (x..).zip(pixels).zip(&self.sprite_buf[x..stop]) {
+                *pixel = if sprite != 0 {
+                    PALETTE[sprite as usize]
+                } else {
+                    cell.pixel(at)
+                };
+            }
+            x = stop;
+        }
+    }
+
+    /// The background cell covering column `x` of `line`, before sprites, from
+    /// the live registers and VRAM. All backdrop when the display is blanked.
+    fn cell_at(&self, line: usize, x: usize) -> Cell {
+        let backdrop = self.backdrop_color();
+        let colour = |index: u8| {
+            if index == 0 {
+                backdrop
+            } else {
+                PALETTE[usize::from(index)]
+            }
+        };
+        let start = x & !7;
+        let blank = Cell {
+            start,
+            end: start + 8,
+            pattern: 0,
+            set: backdrop,
+            clear: backdrop,
+        };
         if !self.display_enabled() {
-            return self.backdrop_color();
+            return blank;
         }
-        match self.mode() {
-            Mode::GraphicsI => self.graphics_i_pixel(line, x),
-            Mode::GraphicsII => self.graphics_ii_pixel(line, x),
-            Mode::Text => self.text_pixel(line, x),
-            Mode::Multicolor => self.multicolor_pixel(line, x),
-        }
-    }
-
-    // -- Graphics I --
-
-    fn graphics_i_pixel(&self, line: usize, x: usize) -> u32 {
-        let name_base = self.name_table_addr();
-        let pattern_base = self.pattern_table_addr();
-        let color_base = self.color_table_addr();
-        let backdrop = self.backdrop_color();
-
-        let tile_row = line / 8;
-        let row_in_tile = line & 7;
-        let tile_col = x / 8;
-        let bit = x & 7;
-
-        let name = self.vram[(name_base + tile_row * 32 + tile_col) & 0x3FFF] as usize;
-        let pattern_byte = self.vram[(pattern_base + name * 8 + row_in_tile) & 0x3FFF];
-
-        // Color: one byte per group of 8 tiles
-        let color_byte = self.vram[(color_base + name / 8) & 0x3FFF];
-        let fg_idx = (color_byte >> 4) as usize;
-        let bg_idx = (color_byte & 0x0F) as usize;
-
-        if pattern_byte & (0x80 >> bit) != 0 {
-            if fg_idx == 0 {
-                backdrop
-            } else {
-                PALETTE[fg_idx]
+        let row = line & 7;
+        let name_at =
+            |cell: usize| usize::from(self.vram[(self.name_table_addr() + cell) & 0x3FFF]);
+        let (pattern, colours) = match self.mode() {
+            Mode::GraphicsI => {
+                let name = name_at(line / 8 * 32 + x / 8);
+                (
+                    self.vram[(self.pattern_table_addr() + name * 8 + row) & 0x3FFF],
+                    // One colour byte per group of 8 names.
+                    self.vram[(self.color_table_addr() + name / 8) & 0x3FFF],
+                )
             }
-        } else if bg_idx == 0 {
-            backdrop
-        } else {
-            PALETTE[bg_idx]
-        }
-    }
-
-    // -- Graphics II --
-
-    fn graphics_ii_pixel(&self, line: usize, x: usize) -> u32 {
-        let name_base = self.name_table_addr();
-        let backdrop = self.backdrop_color();
-
-        // Graphics II masking
-        let pattern_base = (self.regs[4] as usize & 0x04) * 0x800;
-        let pattern_mask = ((self.regs[4] as usize & 0x03) << 8) | 0xFF;
-        let color_base = (self.regs[3] as usize & 0x80) * 0x40;
-        let color_mask = ((self.regs[3] as usize & 0x7F) << 3) | 0x07;
-
-        let tile_row = line / 8;
-        let row_in_tile = line & 7;
-        let zone = tile_row / 8; // 0, 1, or 2
-        let tile_col = x / 8;
-        let bit = x & 7;
-
-        let name = self.vram[(name_base + tile_row * 32 + tile_col) & 0x3FFF] as usize;
-        let effective = (name + zone * 256) & pattern_mask;
-
-        let pattern_byte = self.vram[(pattern_base + effective * 8 + row_in_tile) & 0x3FFF];
-        let color_byte = self.vram
-            [(color_base + ((effective * 8 + row_in_tile) & (color_mask * 8 + 7))) & 0x3FFF];
-
-        let fg_idx = (color_byte >> 4) as usize;
-        let bg_idx = (color_byte & 0x0F) as usize;
-
-        if pattern_byte & (0x80 >> bit) != 0 {
-            if fg_idx == 0 {
-                backdrop
-            } else {
-                PALETTE[fg_idx]
+            Mode::GraphicsII => {
+                let pattern_base = (self.regs[4] as usize & 0x04) * 0x800;
+                let pattern_mask = ((self.regs[4] as usize & 0x03) << 8) | 0xFF;
+                let color_base = (self.regs[3] as usize & 0x80) * 0x40;
+                let color_mask = ((self.regs[3] as usize & 0x7F) << 3) | 0x07;
+                // The screen is three zones of 256 names each.
+                let zone = line / 64;
+                let effective = (name_at(line / 8 * 32 + x / 8) + zone * 256) & pattern_mask;
+                let offset = effective * 8 + row;
+                (
+                    self.vram[(pattern_base + offset) & 0x3FFF],
+                    self.vram[(color_base + (offset & (color_mask * 8 + 7))) & 0x3FFF],
+                )
             }
-        } else if bg_idx == 0 {
-            backdrop
-        } else {
-            PALETTE[bg_idx]
-        }
-    }
-
-    // -- Text --
-
-    fn text_pixel(&self, line: usize, x: usize) -> u32 {
-        // 8-pixel border on each side of the 240-pixel (40 x 6) text field.
-        if !(8..248).contains(&x) {
-            return self.backdrop_color();
-        }
-
-        let name_base = self.name_table_addr();
-        let pattern_base = self.pattern_table_addr();
-
-        let fg_idx = (self.regs[7] >> 4) as usize;
-        let bg_idx = (self.regs[7] & 0x0F) as usize;
-        let fg = if fg_idx == 0 {
-            PALETTE[1]
-        } else {
-            PALETTE[fg_idx]
+            Mode::Text => {
+                // 8-pixel border on each side of the 240-pixel (40 x 6) field.
+                if !(8..248).contains(&x) {
+                    return blank;
+                }
+                let column = (x - 8) / 6;
+                let name = name_at(line / 8 * 40 + column);
+                let start = 8 + column * 6;
+                // Only the upper 6 bits of each pattern byte show, and colour
+                // 0 is black here.
+                let text = |index: u8| PALETTE[usize::from(index.max(1))];
+                return Cell {
+                    start,
+                    end: start + 6,
+                    pattern: self.vram[(self.pattern_table_addr() + name * 8 + row) & 0x3FFF],
+                    set: text(self.regs[7] >> 4),
+                    clear: text(self.regs[7] & 0x0F),
+                };
+            }
+            Mode::Multicolor => {
+                let name = name_at(line / 8 * 32 + x / 8);
+                // Which 2-byte pair to use depends on the tile row mod 4. The
+                // left 4 pixels use the high nibble, the right 4 the low.
+                let pair = (line / 8 % 4) * 2 + row / 4;
+                (
+                    0xF0,
+                    self.vram[(self.pattern_table_addr() + name * 8 + pair) & 0x3FFF],
+                )
+            }
         };
-        let bg = if bg_idx == 0 {
-            PALETTE[1]
-        } else {
-            PALETTE[bg_idx]
-        };
-
-        let char_row = line / 8;
-        let row_in_char = line & 7;
-        let cx = x - 8;
-        let col = cx / 6;
-        let bit = cx % 6; // only the upper 6 bits of each pattern byte show
-
-        let name = self.vram[(name_base + char_row * 40 + col) & 0x3FFF] as usize;
-        let pattern_byte = self.vram[(pattern_base + name * 8 + row_in_char) & 0x3FFF];
-
-        if pattern_byte & (0x80 >> bit) != 0 {
-            fg
-        } else {
-            bg
+        Cell {
+            pattern,
+            set: colour(colours >> 4),
+            clear: colour(colours & 0x0F),
+            ..blank
         }
-    }
-
-    // -- Multicolor --
-
-    fn multicolor_pixel(&self, line: usize, x: usize) -> u32 {
-        let name_base = self.name_table_addr();
-        let pattern_base = self.pattern_table_addr();
-        let backdrop = self.backdrop_color();
-
-        let tile_row = line / 8;
-        let row_in_tile = line & 7;
-        // Which 2-byte pair to use: depends on tile row mod 4
-        let pattern_row = (tile_row % 4) * 2 + row_in_tile / 4;
-        let tile_col = x / 8;
-
-        let name = self.vram[(name_base + tile_row * 32 + tile_col) & 0x3FFF] as usize;
-        let color_byte = self.vram[(pattern_base + name * 8 + pattern_row) & 0x3FFF];
-
-        // Left 4 pixels use the high nibble, right 4 the low nibble.
-        let idx = if x & 7 < 4 {
-            (color_byte >> 4) as usize
-        } else {
-            (color_byte & 0x0F) as usize
-        };
-        if idx == 0 { backdrop } else { PALETTE[idx] }
     }
 
     // -----------------------------------------------------------------------
@@ -1277,6 +1322,7 @@ impl Tms9918 {
         ]);
         p += 8;
         self.vram.copy_from_slice(&data[p..p + 16384]);
+        self.cell = Cell::default();
         p += 16384;
         let dots_left = u16::from_le_bytes([data[p + 1], data[p + 2]]);
         self.pending_access = match data[p] {
@@ -1299,6 +1345,164 @@ impl Tms9918 {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// The background a pixel at a time, as a check on [`Tms9918::cell_at`].
+#[cfg(test)]
+impl Tms9918 {
+    /// The background colour at column `x` of `line`, before sprites. Returns
+    /// the backdrop when the display is blanked.
+    fn bg_pixel(&self, line: usize, x: usize) -> u32 {
+        if !self.display_enabled() {
+            return self.backdrop_color();
+        }
+        match self.mode() {
+            Mode::GraphicsI => self.graphics_i_pixel(line, x),
+            Mode::GraphicsII => self.graphics_ii_pixel(line, x),
+            Mode::Text => self.text_pixel(line, x),
+            Mode::Multicolor => self.multicolor_pixel(line, x),
+        }
+    }
+
+    // -- Graphics I --
+
+    fn graphics_i_pixel(&self, line: usize, x: usize) -> u32 {
+        let name_base = self.name_table_addr();
+        let pattern_base = self.pattern_table_addr();
+        let color_base = self.color_table_addr();
+        let backdrop = self.backdrop_color();
+
+        let tile_row = line / 8;
+        let row_in_tile = line & 7;
+        let tile_col = x / 8;
+        let bit = x & 7;
+
+        let name = self.vram[(name_base + tile_row * 32 + tile_col) & 0x3FFF] as usize;
+        let pattern_byte = self.vram[(pattern_base + name * 8 + row_in_tile) & 0x3FFF];
+
+        // Color: one byte per group of 8 tiles
+        let color_byte = self.vram[(color_base + name / 8) & 0x3FFF];
+        let fg_idx = (color_byte >> 4) as usize;
+        let bg_idx = (color_byte & 0x0F) as usize;
+
+        if pattern_byte & (0x80 >> bit) != 0 {
+            if fg_idx == 0 {
+                backdrop
+            } else {
+                PALETTE[fg_idx]
+            }
+        } else if bg_idx == 0 {
+            backdrop
+        } else {
+            PALETTE[bg_idx]
+        }
+    }
+
+    // -- Graphics II --
+
+    fn graphics_ii_pixel(&self, line: usize, x: usize) -> u32 {
+        let name_base = self.name_table_addr();
+        let backdrop = self.backdrop_color();
+
+        // Graphics II masking
+        let pattern_base = (self.regs[4] as usize & 0x04) * 0x800;
+        let pattern_mask = ((self.regs[4] as usize & 0x03) << 8) | 0xFF;
+        let color_base = (self.regs[3] as usize & 0x80) * 0x40;
+        let color_mask = ((self.regs[3] as usize & 0x7F) << 3) | 0x07;
+
+        let tile_row = line / 8;
+        let row_in_tile = line & 7;
+        let zone = tile_row / 8; // 0, 1, or 2
+        let tile_col = x / 8;
+        let bit = x & 7;
+
+        let name = self.vram[(name_base + tile_row * 32 + tile_col) & 0x3FFF] as usize;
+        let effective = (name + zone * 256) & pattern_mask;
+
+        let pattern_byte = self.vram[(pattern_base + effective * 8 + row_in_tile) & 0x3FFF];
+        let color_byte = self.vram
+            [(color_base + ((effective * 8 + row_in_tile) & (color_mask * 8 + 7))) & 0x3FFF];
+
+        let fg_idx = (color_byte >> 4) as usize;
+        let bg_idx = (color_byte & 0x0F) as usize;
+
+        if pattern_byte & (0x80 >> bit) != 0 {
+            if fg_idx == 0 {
+                backdrop
+            } else {
+                PALETTE[fg_idx]
+            }
+        } else if bg_idx == 0 {
+            backdrop
+        } else {
+            PALETTE[bg_idx]
+        }
+    }
+
+    // -- Text --
+
+    fn text_pixel(&self, line: usize, x: usize) -> u32 {
+        // 8-pixel border on each side of the 240-pixel (40 x 6) text field.
+        if !(8..248).contains(&x) {
+            return self.backdrop_color();
+        }
+
+        let name_base = self.name_table_addr();
+        let pattern_base = self.pattern_table_addr();
+
+        let fg_idx = (self.regs[7] >> 4) as usize;
+        let bg_idx = (self.regs[7] & 0x0F) as usize;
+        let fg = if fg_idx == 0 {
+            PALETTE[1]
+        } else {
+            PALETTE[fg_idx]
+        };
+        let bg = if bg_idx == 0 {
+            PALETTE[1]
+        } else {
+            PALETTE[bg_idx]
+        };
+
+        let char_row = line / 8;
+        let row_in_char = line & 7;
+        let cx = x - 8;
+        let col = cx / 6;
+        let bit = cx % 6; // only the upper 6 bits of each pattern byte show
+
+        let name = self.vram[(name_base + char_row * 40 + col) & 0x3FFF] as usize;
+        let pattern_byte = self.vram[(pattern_base + name * 8 + row_in_char) & 0x3FFF];
+
+        if pattern_byte & (0x80 >> bit) != 0 {
+            fg
+        } else {
+            bg
+        }
+    }
+
+    // -- Multicolor --
+
+    fn multicolor_pixel(&self, line: usize, x: usize) -> u32 {
+        let name_base = self.name_table_addr();
+        let pattern_base = self.pattern_table_addr();
+        let backdrop = self.backdrop_color();
+
+        let tile_row = line / 8;
+        let row_in_tile = line & 7;
+        // Which 2-byte pair to use: depends on tile row mod 4
+        let pattern_row = (tile_row % 4) * 2 + row_in_tile / 4;
+        let tile_col = x / 8;
+
+        let name = self.vram[(name_base + tile_row * 32 + tile_col) & 0x3FFF] as usize;
+        let color_byte = self.vram[(pattern_base + name * 8 + pattern_row) & 0x3FFF];
+
+        // Left 4 pixels use the high nibble, right 4 the low nibble.
+        let idx = if x & 7 < 4 {
+            (color_byte >> 4) as usize
+        } else {
+            (color_byte & 0x0F) as usize
+        };
+        if idx == 0 { backdrop } else { PALETTE[idx] }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1741,5 +1945,130 @@ mod tests {
             "bottom border should show the post-split backdrop"
         );
         assert_ne!(top, bottom, "a mid-frame VR7 write should split the border");
+    }
+
+    /// A chip whose tables, registers and sprites are random, with the display
+    /// usually on.
+    fn random_vdp(rng: &mut impl FnMut(u64) -> u64) -> Tms9918 {
+        let mut vdp = Tms9918::new([VdpRegion::Ntsc, VdpRegion::Pal][rng(2) as usize]);
+        for byte in &mut vdp.vram {
+            *byte = rng(256) as u8;
+        }
+        for (reg, value) in vdp.regs.iter_mut().enumerate() {
+            *value = random_register(reg, rng);
+        }
+        vdp
+    }
+
+    fn random_register(reg: usize, rng: &mut impl FnMut(u64) -> u64) -> u8 {
+        let value = rng(256) as u8;
+        match reg {
+            0 => value & 0x03,
+            1 if rng(8) != 0 => value & 0x3F & [0x23, 0x23, 0x2B, 0x33][rng(4) as usize] | 0x40,
+            _ => value,
+        }
+    }
+
+    /// Cells against a pixel at a time, worked out from the tables afresh.
+    #[test]
+    fn a_cell_matches_its_pixels() {
+        let mut state = 0x5EED_CE11_u64;
+        let mut rng = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) % n
+        };
+        for _ in 0..60 {
+            let vdp = random_vdp(&mut rng);
+            for _ in 0..400 {
+                let (line, x) = (rng(192) as usize, rng(256) as usize);
+                let cell = vdp.cell_at(line, x);
+                assert!((cell.start..cell.end).contains(&x));
+                for x in cell.start..cell.end {
+                    assert_eq!(cell.pixel(x), vdp.bg_pixel(line, x), "line {line}, x {x}");
+                }
+            }
+        }
+    }
+
+    /// Runs of any length against single dots, with the CPU busy at the ports.
+    /// The single-dot chip forgets its cell each time, so it always redraws
+    /// from what is in memory.
+    #[test]
+    fn a_run_matches_single_dots() {
+        let mut state = 0x5EED_9918_u64;
+        let mut rng = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) % n
+        };
+        let (mut frames, mut interrupts) = (0, 0);
+        for chip in 0..12 {
+            let mut batched = random_vdp(&mut rng);
+            let mut stepped = Tms9918::new(batched.region);
+            stepped.vram = batched.vram;
+            stepped.regs = batched.regs;
+            for turn in 0..4_000 {
+                for _ in 0..rng(4) {
+                    let value = rng(256) as u8;
+                    match rng(6) {
+                        0 => assert_eq!(batched.read_data(), stepped.read_data()),
+                        1 => assert_eq!(batched.read_status(), stepped.read_status()),
+                        2 | 3 => {
+                            batched.write_data(value);
+                            stepped.write_data(value);
+                        }
+                        _ => {
+                            let reg = rng(8) as usize;
+                            let pair = if rng(2) == 0 {
+                                [random_register(reg, &mut rng), 0x80 | reg as u8]
+                            } else {
+                                [value, rng(0x80) as u8]
+                            };
+                            for byte in pair {
+                                batched.write_control(byte);
+                                stepped.write_control(byte);
+                            }
+                        }
+                    }
+                }
+                let dots = [rng(4), rng(40), rng(700), rng(9_000)][rng(4) as usize] as u32;
+                let quiet = stepped.quiet_dots();
+                let raised = stepped.interrupt;
+                let mut frame = false;
+                for dot in 0..dots {
+                    stepped.cell = Cell::default();
+                    let ended = stepped.tick();
+                    frame |= ended;
+                    if dot < quiet {
+                        assert!(!ended && stepped.interrupt == raised, "turn {turn}: {dot}");
+                    } else if dot == quiet {
+                        assert!(ended || stepped.status & 0x80 != 0, "turn {turn}: late");
+                    }
+                }
+                frames += u32::from(frame);
+                interrupts += u32::from(stepped.interrupt && !raised);
+                assert_eq!(batched.run(dots), frame, "chip {chip}, turn {turn}");
+                let state = |vdp: &Tms9918| {
+                    let mut out = Vec::new();
+                    vdp.save_state(&mut out);
+                    out
+                };
+                assert!(
+                    state(&batched) == state(&stepped),
+                    "chip {chip}, turn {turn}"
+                );
+                assert_eq!(batched.pending_access, stepped.pending_access);
+                assert_eq!(batched.cpu_access_overruns(), stepped.cpu_access_overruns());
+                assert!(batched.sprite_buf == stepped.sprite_buf);
+                assert!(
+                    batched.framebuffer == stepped.framebuffer,
+                    "chip {chip}, turn {turn}: picture"
+                );
+            }
+        }
+        assert!(frames > 100 && interrupts > 100, "the chips did too little");
     }
 }
