@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/emu198x/ti-tms9918/compare/emu198x-ti-tms9918-v0.1.1...emu198x-ti-tms9918-v0.1.2) - 2026-12-29
+
+### Performance
+
+- draw the TMS9918's picture in runs
+
 ## [0.1.1] - 2026-12-02
 
 ### Changed
